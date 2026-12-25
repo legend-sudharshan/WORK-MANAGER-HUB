@@ -1,0 +1,62 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Barlow", "Noto Sans Tamil", system-ui, sans-serif;
+  --font-sans: "Public Sans", "Noto Sans Tamil", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-steel-50: #F0F5F9;
+  --color-steel-100: #DCE7F0;
+  --color-steel-200: #B9CFE1;
+  --color-steel-600: #245B8C;
+  --color-steel-700: #1E4E79;
+  --color-steel-800: #163B5C;
+  --color-steel-900: #0F2940;
+
+  --color-canvas: #F4F6F8;
+  --color-surface: #FFFFFF;
+  --color-charcoal: #182026;
+  --color-muted: #52606D;
+  --color-hairline: #E2E6EC;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-charcoal);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Smooth focus rings for keyboard & accessibility */
+:focus-visible {
+  outline: 2px solid #1E4E79;
+  outline-offset: 2px;
+}
+
+/* Clean print stylesheet for PDF report exports */
+@media print {
+  body {
+    background: #FFFFFF !important;
+    color: #000000 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+}

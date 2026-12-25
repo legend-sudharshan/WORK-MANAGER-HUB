@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "Business": {
+      "title": "Business",
+      "description": "Independent tenant workspace holding business identity, owner UID, and workspace settings.",
+      "type": "object",
+      "properties": {
+        "businessId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Manufacturing", "Steel Fabrication", "Welding", "Construction", "Workshop", "Retail", "Other"] },
+        "businessType": { "type": "string", "maxLength": 160 },
+        "address": { "type": "string", "minLength": 2, "maxLength": 240 },
+        "phone": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "settings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["businessId", "businessName", "category", "businessType", "address", "phone", "logoUrl", "ownerUid", "active", "settings", "createdAt", "updatedAt"]
+    },
+    "UserIndex": {
+      "title": "UserIndex",
+      "description": "Strictly private UID-to-businessId lookup record enabling instant tenant routing without cross-business enumeration.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["owner", "worker"] },
+        "workerId": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessId", "role", "workerId", "active", "createdAt", "updatedAt"]
+    },
+    "WorkerInviteIndex": {
+      "title": "WorkerInviteIndex",
+      "description": "Email-keyed worker invite scoped to a single businessId, claimed strictly by verified matching email.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "businessId": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_\\-]+$" },
+        "placeholderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "designation": { "type": "string", "enum": ["Welder", "General Labourer", "Other"] },
+        "joiningDate": { "type": "string", "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "active": { "type": "boolean" },
+        "claimed": { "type": "boolean" },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "businessId", "placeholderUid", "workerId", "name", "phone", "designation", "joiningDate", "active", "claimed", "createdBy", "createdAt", "updatedAt"]
+    },
+    "BusinessMember": {
+      "title": "BusinessMember",
+      "description": "Owner or worker profile scoped strictly inside one business workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 64 },
+        "workerId": { "type": "string", "maxLength": 32 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "email": { "type": "string", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "worker"] },
+        "designation": { "type": "string", "enum": ["Owner", "Welder", "General Labourer", "Other"] },
+        "active": { "type": "boolean" },
+        "joiningDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "enum": ["en", "ta"] },
+        "mustChangePassword": { "type": "boolean" },
+        "authMode": { "type": "string", "enum": ["google", "password", "pending_link"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessId", "workerId", "name", "phone", "role", "designation", "active", "joiningDate", "language", "createdAt", "updatedAt"]
+    },
+    "SavedReport": {
+      "title": "SavedReport",
+      "description": "Immutable business-scoped report snapshot generated by the owner.",
+      "type": "object",
+      "properties": {
+        "reportId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 160 },
+        "mode": { "type": "string", "enum": ["daily", "weekly", "monthly"] },
+        "periodKey": { "type": "string", "maxLength": 32 },
+        "totalWorkers": { "type": "number" },
+        "presentDays": { "type": "number" },
+        "totalHours": { "type": "number" },
+        "overtimeHours": { "type": "number" },
+        "completedTasks": { "type": "number" },
+        "pendingTasks": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reportId", "businessId", "title", "mode", "periodKey", "totalWorkers", "presentDays", "totalHours", "overtimeHours", "completedTasks", "pendingTasks", "createdBy", "createdByName", "createdAt"]
+    },
+    "WorkspaceDocument": {
+      "title": "WorkspaceDocument",
+      "description": "Business-scoped policy, safety, or HR document metadata link.",
+      "type": "object",
+      "properties": {
+        "docId": { "type": "string", "maxLength": 128 },
+        "businessId": { "type": "string", "maxLength": 64 },
+        "title": { "type": "string", "maxLength": 140 },
+        "category": { "type": "string", "enum": ["policy", "safety", "hr", "other"] },
+        "url": { "type": "string", "maxLength": 500 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "uploadedBy": { "type": "string", "maxLength": 128 },
+        "uploadedByName": { "type": "string", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["docId", "businessId", "title", "category", "url", "notes", "uploadedBy", "uploadedByName", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/userIndex/{uid}": { "schema": { "$ref": "#/entities/UserIndex" }, "description": "Tenant routing index." },
+    "/workerInviteIndex/{inviteEmail}": { "schema": { "$ref": "#/entities/WorkerInviteIndex" }, "description": "Tenant-scoped worker email invites." },
+    "/businesses/{businessId}": { "schema": { "$ref": "#/entities/Business" }, "description": "Independent business workspace root." },
+    "/businesses/{businessId}/members/{uid}": { "schema": { "$ref": "#/entities/BusinessMember" }, "description": "Business members (owner & workers)." },
+    "/businesses/{businessId}/workerCompensation/{uid}": { "schema": "WorkerCompensation", "description": "Owner-only wages and notes." },
+    "/businesses/{businessId}/attendance/{attendanceId}": { "schema": "AttendanceRecord", "description": "Daily attendance records scoped to businessId." },
+    "/businesses/{businessId}/tasks/{taskId}": { "schema": "WorkTask", "description": "Tasks scoped to businessId." },
+    "/businesses/{businessId}/tasks/{taskId}/voiceNotes/{noteId}": { "schema": "TaskVoiceNote", "description": "Voice notes scoped to business task." },
+    "/businesses/{businessId}/notifications/{notificationId}": { "schema": "NotificationItem", "description": "Tenant-scoped notifications." },
+    "/businesses/{businessId}/announcements/{announcementId}": { "schema": "Announcement", "description": "Tenant-scoped announcements." },
+    "/businesses/{businessId}/reports/{reportId}": { "schema": { "$ref": "#/entities/SavedReport" }, "description": "Saved report snapshots scoped to businessId." },
+    "/businesses/{businessId}/documents/{docId}": { "schema": { "$ref": "#/entities/WorkspaceDocument" }, "description": "Business documents/policies scoped to businessId." },
+    "/businesses/{businessId}/auditLogs/{logId}": { "schema": "AuditLog", "description": "Immutable owner audit trail scoped to businessId." }
+  }
+}

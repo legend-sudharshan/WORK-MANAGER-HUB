@@ -1,0 +1,6 @@
+{
+  "name": "SRI PERIYANAYAGI INDUSTRIES – Work Manager",
+  "description": "Industrial workforce management, attendance tracking, job assignments, reporting, and Tamil/English PWA for Sri Periyanayagi Industries.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

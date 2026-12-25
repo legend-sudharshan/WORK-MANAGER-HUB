@@ -1,0 +1,1265 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers (Zero Hardcoded Owner Emails)
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 160 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBusinessId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 64 && id.matches('^[a-z0-9_\\-]+$');
+    }
+
+    function isValidDateString(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidEmailKey(e) {
+      return e is string && e.size() >= 3 && e.size() <= 160 && e.matches('^[^/\\s]+@[^/\\s]+$');
+    }
+
+    function isValidTimeString(t) {
+      return t is string && t.size() == 5 && t.matches('^\\d{2}:\\d{2}$');
+    }
+
+    function hasVerifiedEmail() {
+      return isSignedIn()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function isSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Legacy marker check solely for preserving/migrating pre-multi-tenant data
+    function isLegacyAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Multi-tenant authorization gates (always verified server-side via Firestore docs)
+    function isAnyBusinessOwner() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/userIndex/$(request.auth.uid))
+        && get(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.role in ['owner', 'primary_owner']
+        && get(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.active == true;
+    }
+
+    function isAnyBusinessAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/userIndex/$(request.auth.uid))
+        && get(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.role in ['owner', 'primary_owner', 'business_admin']
+        && get(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.active == true;
+    }
+
+    // Strict Primary Owner check (uses immutable/transfer-controlled business.ownerUid)
+    function isBusinessOwner(businessId) {
+      return isSignedIn()
+        && isValidBusinessId(businessId)
+        && exists(/databases/$(database)/documents/businesses/$(businessId))
+        && get(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid
+        && get(/databases/$(database)/documents/businesses/$(businessId)).data.active == true;
+    }
+
+    // Active member of business (covers primary_owner, owner, business_admin, worker)
+    function isActiveBusinessMember(businessId, uid) {
+      return isSignedIn()
+        && isValidBusinessId(businessId)
+        && exists(/databases/$(database)/documents/businesses/$(businessId))
+        && get(/databases/$(database)/documents/businesses/$(businessId)).data.active == true
+        && exists(/databases/$(database)/documents/businesses/$(businessId)/members/$(uid))
+        && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(uid)).data.active == true
+        && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(uid)).data.businessId == businessId;
+    }
+
+    // Active administrative member (primary_owner, legacy owner, OR business_admin)
+    function isBusinessAdminMember(businessId) {
+      return isBusinessOwner(businessId)
+        || (
+          isActiveBusinessMember(businessId, request.auth.uid)
+          && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.role in ['owner', 'primary_owner', 'business_admin']
+        );
+    }
+
+    // Granular permission check: Primary Owner always allowed; Business Admin checked server-side
+    function hasAdminPerm(businessId, perm) {
+      return isBusinessOwner(businessId)
+        || (
+          isBusinessAdminMember(businessId)
+          && ('permissions' in get(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data)
+          && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.permissions is map
+          && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.permissions[perm] == true
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Tenant Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidWorkspaceSettings(s) {
+      return s is map
+        && s.keys().hasAll(['shiftStartIst', 'shiftEndIst', 'gracePeriodMinutes', 'standardWorkMinutes', 'overtimeEnabled', 'weeklyHolidays', 'defaultTaskPriority', 'defaultLanguage', 'allowWorkerSelfCheckIn', 'lateArrivalAction'])
+        && s.keys().hasOnly(['shiftStartIst', 'shiftEndIst', 'gracePeriodMinutes', 'standardWorkMinutes', 'overtimeEnabled', 'weeklyHolidays', 'defaultTaskPriority', 'defaultLanguage', 'allowWorkerSelfCheckIn', 'lateArrivalAction'])
+        && isValidTimeString(s.shiftStartIst)
+        && isValidTimeString(s.shiftEndIst)
+        && s.gracePeriodMinutes is number && s.gracePeriodMinutes >= 0 && s.gracePeriodMinutes <= 180
+        && s.standardWorkMinutes is number && s.standardWorkMinutes >= 60 && s.standardWorkMinutes <= 960
+        && s.overtimeEnabled is bool
+        && s.weeklyHolidays is list && s.weeklyHolidays.size() <= 7
+        && (s.weeklyHolidays.size() == 0 || s.weeklyHolidays[0] is string)
+        && s.defaultTaskPriority in ['normal', 'high', 'urgent']
+        && s.defaultLanguage in ['en', 'ta']
+        && s.allowWorkerSelfCheckIn is bool
+        && s.lateArrivalAction in ['flag', 'notify_owner'];
+    }
+
+    function isValidBusiness(data) {
+      return data.keys().hasAll(['businessId', 'businessName', 'category', 'businessType', 'address', 'phone', 'logoUrl', 'ownerUid', 'active', 'settings', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['businessId', 'businessName', 'category', 'businessType', 'address', 'phone', 'logoUrl', 'ownerUid', 'active', 'settings', 'createdAt', 'updatedAt'])
+        && isValidBusinessId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120
+        && data.category in ['Manufacturing', 'Steel Fabrication', 'Welding', 'Construction', 'Workshop', 'Retail', 'Other']
+        && data.businessType is string && data.businessType.size() <= 160
+        && data.address is string && data.address.size() >= 2 && data.address.size() <= 240
+        && data.phone is string && data.phone.size() >= 6 && data.phone.size() <= 24
+        && data.logoUrl is string && data.logoUrl.size() <= 500
+        && isValidId(data.ownerUid)
+        && data.active is bool
+        && isValidWorkspaceSettings(data.settings)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminPermissions(p) {
+      return p is map
+        && p.keys().hasAll(['manageWorkers', 'manageTasks', 'manageAttendance', 'viewReports', 'manageSettings', 'manageCompensation', 'viewAuditLogs'])
+        && p.keys().hasOnly(['manageWorkers', 'manageTasks', 'manageAttendance', 'viewReports', 'manageSettings', 'manageCompensation', 'viewAuditLogs'])
+        && p.manageWorkers is bool
+        && p.manageTasks is bool
+        && p.manageAttendance is bool
+        && p.viewReports is bool
+        && p.manageSettings is bool
+        && p.manageCompensation is bool
+        && p.viewAuditLogs is bool;
+    }
+
+    function isValidUserIndex(data) {
+      return data.keys().hasAll(['uid', 'businessId', 'role', 'workerId', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'businessId', 'role', 'workerId', 'active', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidBusinessId(data.businessId)
+        && data.role in ['owner', 'primary_owner', 'business_admin', 'worker']
+        && data.workerId is string && data.workerId.size() >= 2 && data.workerId.size() <= 32 && data.workerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['uid', 'businessId', 'workerId', 'name', 'phone', 'role', 'designation', 'active', 'joiningDate', 'language', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'businessId', 'workerId', 'name', 'phone', 'email', 'role', 'designation', 'active', 'joiningDate', 'photoUrl', 'language', 'mustChangePassword', 'authMode', 'invitedBy', 'permissions', 'createdAt', 'updatedAt', 'joinedAt'])
+        && isValidId(data.uid)
+        && isValidBusinessId(data.businessId)
+        && data.workerId is string && data.workerId.size() >= 2 && data.workerId.size() <= 32 && data.workerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.phone is string && data.phone.size() <= 24
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.role in ['owner', 'primary_owner', 'business_admin', 'worker']
+        && data.designation in ['Owner', 'Admin', 'Welder', 'General Labourer', 'Other']
+        && data.active is bool
+        && isValidDateString(data.joiningDate)
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.language in ['en', 'ta']
+        && (!('mustChangePassword' in data) || data.mustChangePassword is bool)
+        && (!('authMode' in data) || data.authMode in ['google', 'password', 'pending_link'])
+        && (!('invitedBy' in data) || data.invitedBy == null || isValidId(data.invitedBy))
+        && (!('permissions' in data) || isValidAdminPermissions(data.permissions))
+        && (!('joinedAt' in data) || data.joinedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkerCompensation(data) {
+      return data.keys().hasAll(['uid', 'workerId', 'dailyWage', 'overtimeRateHourly', 'notes', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'workerId', 'dailyWage', 'overtimeRateHourly', 'notes', 'updatedBy', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.workerId is string && data.workerId.size() >= 2 && data.workerId.size() <= 32 && data.workerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.dailyWage is number && data.dailyWage >= 0 && data.dailyWage <= 100000
+        && data.overtimeRateHourly is number && data.overtimeRateHourly >= 0 && data.overtimeRateHourly <= 20000
+        && data.notes is string && data.notes.size() <= 500
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['attendanceId', 'workerUid', 'workerId', 'workerName', 'designation', 'date', 'totalWorkingMinutes', 'status', 'isLate', 'lateMinutes', 'missedCheckout', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['attendanceId', 'businessId', 'workerUid', 'workerId', 'workerName', 'designation', 'date', 'checkInAt', 'checkOutAt', 'totalWorkingMinutes', 'status', 'isLate', 'lateMinutes', 'missedCheckout', 'correctionReason', 'correctedBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.attendanceId)
+        && (!('businessId' in data) || isValidBusinessId(data.businessId))
+        && isValidId(data.workerUid)
+        && data.workerId is string && data.workerId.size() >= 2 && data.workerId.size() <= 32 && data.workerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.workerName is string && data.workerName.size() >= 1 && data.workerName.size() <= 100
+        && data.designation in ['Owner', 'Welder', 'General Labourer', 'Other']
+        && isValidDateString(data.date)
+        && (!('checkInAt' in data) || data.checkInAt == null || data.checkInAt is timestamp)
+        && (!('checkOutAt' in data) || data.checkOutAt == null || data.checkOutAt is timestamp)
+        && data.totalWorkingMinutes is number && data.totalWorkingMinutes >= 0 && data.totalWorkingMinutes <= 1440
+        && data.status in ['working', 'checked_out', 'late', 'absent', 'missed_checkout', 'corrected']
+        && data.isLate is bool
+        && data.lateMinutes is number && data.lateMinutes >= 0 && data.lateMinutes <= 1440
+        && data.missedCheckout is bool
+        && (!('correctionReason' in data) || data.correctionReason == null || (data.correctionReason is string && data.correctionReason.size() <= 400))
+        && (!('correctedBy' in data) || data.correctedBy == null || (data.correctedBy is string && data.correctedBy.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkTask(data) {
+      return data.keys().hasAll(['taskId', 'code', 'title', 'description', 'assignedWorkerUids', 'assignedWorkerNames', 'assignedDate', 'deadline', 'priority', 'status', 'progressPercent', 'completionNotes', 'ownerFeedback', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['taskId', 'businessId', 'code', 'title', 'description', 'assignedWorkerUids', 'assignedWorkerNames', 'assignedDate', 'deadline', 'priority', 'status', 'progressPercent', 'completionNotes', 'ownerFeedback', 'createdBy', 'approvedBy', 'approvedAt', 'completedAt', 'ownerVoiceCount', 'workerVoiceCount', 'createdAt', 'updatedAt'])
+        && isValidId(data.taskId)
+        && (!('businessId' in data) || isValidBusinessId(data.businessId))
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 24 && data.code.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.description is string && data.description.size() <= 1500
+        && data.assignedWorkerUids is list && data.assignedWorkerUids.size() <= 20
+        && (data.assignedWorkerUids.size() == 0 || data.assignedWorkerUids[0] is string)
+        && data.assignedWorkerNames is list && data.assignedWorkerNames.size() <= 20
+        && (data.assignedWorkerNames.size() == 0 || data.assignedWorkerNames[0] is string)
+        && isValidDateString(data.assignedDate)
+        && isValidDateString(data.deadline)
+        && data.priority in ['normal', 'high', 'urgent']
+        && data.status in ['assigned', 'accepted', 'in_progress', 'completed', 'approved', 'rejected']
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.completionNotes is string && data.completionNotes.size() <= 1000
+        && data.ownerFeedback is string && data.ownerFeedback.size() <= 600
+        && isValidId(data.createdBy)
+        && (!('approvedBy' in data) || data.approvedBy == null || (data.approvedBy is string && data.approvedBy.size() <= 128))
+        && (!('approvedAt' in data) || data.approvedAt == null || data.approvedAt is timestamp)
+        && (!('completedAt' in data) || data.completedAt == null || data.completedAt is timestamp)
+        && (!('ownerVoiceCount' in data) || (data.ownerVoiceCount is number && data.ownerVoiceCount >= 0 && data.ownerVoiceCount <= 200))
+        && (!('workerVoiceCount' in data) || (data.workerVoiceCount is number && data.workerVoiceCount >= 0 && data.workerVoiceCount <= 200))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoiceNote(data) {
+      return data.keys().hasAll(['noteId', 'taskId', 'senderUid', 'senderName', 'senderRole', 'kind', 'mimeType', 'audioBase64', 'durationSeconds', 'caption', 'createdAt'])
+        && data.keys().hasOnly(['noteId', 'taskId', 'senderUid', 'senderName', 'senderRole', 'kind', 'mimeType', 'audioBase64', 'durationSeconds', 'caption', 'createdAt'])
+        && isValidId(data.noteId)
+        && isValidId(data.taskId)
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 100
+        && data.senderRole in ['owner', 'primary_owner', 'business_admin', 'worker']
+        && data.kind in ['assignment', 'progress', 'feedback']
+        && data.mimeType is string && data.mimeType.size() >= 5 && data.mimeType.size() <= 80 && data.mimeType.matches('^audio/[a-zA-Z0-9.+\\-]+(;.*)?$')
+        && data.audioBase64 is string && data.audioBase64.size() >= 100 && data.audioBase64.size() <= 450000
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 120
+        && data.caption is string && data.caption.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['notificationId', 'recipientId', 'recipientUid', 'title', 'message', 'type', 'relatedId', 'read', 'createdAt'])
+        && data.keys().hasOnly(['notificationId', 'businessId', 'recipientId', 'recipientUid', 'title', 'message', 'type', 'relatedId', 'read', 'createdAt'])
+        && isValidId(data.notificationId)
+        && (!('businessId' in data) || isValidBusinessId(data.businessId))
+        && data.recipientId is string && data.recipientId.size() >= 1 && data.recipientId.size() <= 128
+        && data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.type in ['check_in', 'check_out', 'task_assigned', 'task_updated', 'task_completed', 'task_approved', 'task_rejected', 'missed_checkout', 'announcement', 'reminder']
+        && data.relatedId is string && data.relatedId.size() <= 160
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['announcementId', 'title', 'message', 'priority', 'createdBy', 'createdByName', 'createdAt'])
+        && data.keys().hasOnly(['announcementId', 'businessId', 'title', 'message', 'priority', 'createdBy', 'createdByName', 'createdAt'])
+        && isValidId(data.announcementId)
+        && (!('businessId' in data) || isValidBusinessId(data.businessId))
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.message is string && data.message.size() >= 2 && data.message.size() <= 1000
+        && data.priority in ['normal', 'important']
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['logId', 'actorUid', 'actorName', 'action', 'targetType', 'targetId', 'reason', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['logId', 'businessId', 'actorUid', 'actorName', 'action', 'targetType', 'targetId', 'reason', 'summary', 'createdAt'])
+        && isValidId(data.logId)
+        && (!('businessId' in data) || isValidBusinessId(data.businessId))
+        && isValidId(data.actorUid)
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 64
+        && data.targetType in ['worker', 'admin', 'attendance', 'task', 'settings', 'announcement', 'document', 'report', 'business', 'session']
+        && data.targetId is string && data.targetId.size() <= 160
+        && data.reason is string && data.reason.size() <= 400
+        && data.summary is string && data.summary.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminInvite(data) {
+      return data.keys().hasAll(['token', 'email', 'businessId', 'businessName', 'name', 'phone', 'role', 'permissions', 'active', 'claimed', 'revoked', 'expiresAtMs', 'expiresAt', 'invitedBy', 'invitedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['token', 'email', 'businessId', 'businessName', 'name', 'phone', 'role', 'permissions', 'active', 'claimed', 'revoked', 'claimedByUid', 'expiresAtMs', 'expiresAt', 'invitedBy', 'invitedByName', 'createdAt', 'updatedAt'])
+        && data.token is string && data.token.size() >= 24 && data.token.size() <= 96 && data.token.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidEmailKey(data.email)
+        && isValidBusinessId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.phone is string && data.phone.size() <= 24
+        && data.role == 'business_admin'
+        && isValidAdminPermissions(data.permissions)
+        && data.active is bool
+        && data.claimed is bool
+        && data.revoked is bool
+        && (!('claimedByUid' in data) || data.claimedByUid == null || isValidId(data.claimedByUid))
+        && data.expiresAtMs is number
+        && data.expiresAt is timestamp
+        && isValidId(data.invitedBy)
+        && data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminInviteIndex(data) {
+      return data.keys().hasAll(['email', 'token', 'businessId', 'businessName', 'role', 'claimed', 'revoked', 'expiresAtMs', 'invitedBy', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'token', 'businessId', 'businessName', 'role', 'claimed', 'revoked', 'expiresAtMs', 'invitedBy', 'updatedAt'])
+        && isValidEmailKey(data.email)
+        && data.token is string && data.token.size() >= 24 && data.token.size() <= 96 && data.token.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidBusinessId(data.businessId)
+        && data.businessName is string && data.businessName.size() >= 2 && data.businessName.size() <= 120
+        && data.role == 'business_admin'
+        && data.claimed is bool
+        && data.revoked is bool
+        && data.expiresAtMs is number
+        && isValidId(data.invitedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSession(data) {
+      return data.keys().hasAll(['sessionId', 'uid', 'userName', 'userEmail', 'businessId', 'deviceLabel', 'browser', 'os', 'loginAtMs', 'lastActiveAtMs', 'loginAt', 'lastActiveAt', 'revoked'])
+        && data.keys().hasOnly(['sessionId', 'uid', 'userName', 'userEmail', 'businessId', 'deviceLabel', 'browser', 'os', 'loginAtMs', 'lastActiveAtMs', 'loginAt', 'lastActiveAt', 'revoked', 'revokedAt', 'revokedBy'])
+        && isValidId(data.sessionId)
+        && isValidId(data.uid)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100
+        && data.userEmail is string && data.userEmail.size() <= 160
+        && isValidBusinessId(data.businessId)
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120
+        && data.browser is string && data.browser.size() <= 40
+        && data.os is string && data.os.size() <= 40
+        && data.loginAtMs is number
+        && data.lastActiveAtMs is number
+        && data.loginAt is timestamp
+        && data.lastActiveAt is timestamp
+        && data.revoked is bool
+        && (!('revokedAt' in data) || data.revokedAt == null || data.revokedAt is timestamp)
+        && (!('revokedBy' in data) || data.revokedBy == null || isValidId(data.revokedBy));
+    }
+
+    function isValidWorkerInviteIndex(data) {
+      return data.keys().hasAll(['email', 'businessId', 'placeholderUid', 'workerId', 'name', 'phone', 'designation', 'joiningDate', 'active', 'claimed', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'businessId', 'placeholderUid', 'workerId', 'name', 'phone', 'designation', 'joiningDate', 'photoUrl', 'active', 'claimed', 'claimedByUid', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidEmailKey(data.email)
+        && isValidBusinessId(data.businessId)
+        && isValidId(data.placeholderUid)
+        && data.workerId is string && data.workerId.size() >= 2 && data.workerId.size() <= 32 && data.workerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.phone is string && data.phone.size() <= 24
+        && data.designation in ['Welder', 'General Labourer', 'Other']
+        && isValidDateString(data.joiningDate)
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.active is bool
+        && data.claimed is bool
+        && (!('claimedByUid' in data) || data.claimedByUid == null || isValidId(data.claimedByUid))
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSavedReport(data) {
+      return data.keys().hasAll(['reportId', 'businessId', 'title', 'mode', 'periodKey', 'totalWorkers', 'presentDays', 'totalHours', 'overtimeHours', 'completedTasks', 'pendingTasks', 'createdBy', 'createdByName', 'createdAt'])
+        && data.keys().hasOnly(['reportId', 'businessId', 'title', 'mode', 'periodKey', 'totalWorkers', 'presentDays', 'totalHours', 'overtimeHours', 'completedTasks', 'pendingTasks', 'createdBy', 'createdByName', 'createdAt'])
+        && isValidId(data.reportId)
+        && isValidBusinessId(data.businessId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 160
+        && data.mode in ['daily', 'weekly', 'monthly']
+        && data.periodKey is string && data.periodKey.size() >= 4 && data.periodKey.size() <= 32
+        && data.totalWorkers is number && data.totalWorkers >= 0 && data.totalWorkers <= 5000
+        && data.presentDays is number && data.presentDays >= 0 && data.presentDays <= 100000
+        && data.totalHours is number && data.totalHours >= 0 && data.totalHours <= 1000000
+        && data.overtimeHours is number && data.overtimeHours >= 0 && data.overtimeHours <= 1000000
+        && data.completedTasks is number && data.completedTasks >= 0 && data.completedTasks <= 100000
+        && data.pendingTasks is number && data.pendingTasks >= 0 && data.pendingTasks <= 100000
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkspaceDocument(data) {
+      return data.keys().hasAll(['docId', 'businessId', 'title', 'category', 'url', 'notes', 'uploadedBy', 'uploadedByName', 'createdAt'])
+        && data.keys().hasOnly(['docId', 'businessId', 'title', 'category', 'url', 'notes', 'uploadedBy', 'uploadedByName', 'createdAt'])
+        && isValidId(data.docId)
+        && isValidBusinessId(data.businessId)
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 140
+        && data.category in ['policy', 'safety', 'hr', 'other']
+        && data.url is string && data.url.size() <= 500
+        && data.notes is string && data.notes.size() <= 600
+        && isValidId(data.uploadedBy)
+        && data.uploadedByName is string && data.uploadedByName.size() >= 1 && data.uploadedByName.size() <= 100
+        && data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // 1. MULTI-TENANT ROUTING INDEXES (Strictly Private)
+    // =========================================================================
+
+    // /userIndex/{uid}: maps authenticated UID -> exactly one businessId & role
+    match /userIndex/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        isSelf(uid)
+        || (resource == null && isLegacyAdmin())
+        || (resource != null && isBusinessAdminMember(existing().businessId))
+      );
+      allow list: if isSignedIn() && existing().businessId is string && isBusinessAdminMember(existing().businessId);
+      allow create: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserIndex(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          // Path A: Brand-new user creating their own business workspace (atomic batch)
+          (
+            isSelf(uid)
+            && incoming().role in ['owner', 'primary_owner']
+            && incoming().active == true
+            && !exists(/databases/$(database)/documents/userIndex/$(uid))
+            && existsAfter(/databases/$(database)/documents/businesses/$(incoming().businessId))
+            && getAfter(/databases/$(database)/documents/businesses/$(incoming().businessId)).data.ownerUid == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/businesses/$(incoming().businessId)/members/$(uid))
+            && getAfter(/databases/$(database)/documents/businesses/$(incoming().businessId)/members/$(uid)).data.role in ['owner', 'primary_owner']
+          )
+          // Path B: Verified worker claiming an unclaimed email invite (atomic batch)
+          || (
+            isSelf(uid)
+            && hasVerifiedEmail()
+            && incoming().role == 'worker'
+            && !exists(/databases/$(database)/documents/userIndex/$(uid))
+            && exists(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower()))
+            && get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.claimed == false
+            && incoming().businessId == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.businessId
+            && incoming().workerId == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.workerId
+            && incoming().active == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.active
+          )
+          // Path C: Admin with manageWorkers provisioning a worker inside THEIR business
+          || (
+            incoming().role == 'worker'
+            && hasAdminPerm(incoming().businessId, 'manageWorkers')
+          )
+          // Path D: Verified invitee claiming a valid single-use, unexpired business_admin invite (atomic batch)
+          || (
+            isSelf(uid)
+            && hasVerifiedEmail()
+            && incoming().role == 'business_admin'
+            && incoming().active == true
+            && !exists(/databases/$(database)/documents/userIndex/$(uid))
+            && exists(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower()))
+            && get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.claimed == false
+            && get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.revoked == false
+            && incoming().businessId == get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.businessId
+            && getAfter(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.claimed == true
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(uid)
+        && isValidUserIndex(incoming())
+        && incoming().uid == existing().uid
+        && incoming().businessId == existing().businessId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Primary owner can deactivate/reactivate workers or business_admins, or change role during ownership transfer
+          (
+            isBusinessOwner(existing().businessId)
+            && (
+              (existing().role in ['worker', 'business_admin'] && incoming().role == existing().role)
+              || (
+                existing().role == 'business_admin'
+                && incoming().role == 'primary_owner'
+                && getAfter(/databases/$(database)/documents/businesses/$(existing().businessId)).data.ownerUid == uid
+              )
+              || (
+                uid == request.auth.uid
+                && existing().role in ['owner', 'primary_owner']
+                && incoming().role == 'business_admin'
+                && getAfter(/databases/$(database)/documents/businesses/$(existing().businessId)).data.ownerUid != uid
+              )
+            )
+          )
+          // Business admin with manageWorkers can manage worker active/workerId ONLY
+          || (
+            hasAdminPerm(existing().businessId, 'manageWorkers')
+            && existing().role == 'worker'
+            && incoming().role == 'worker'
+          )
+        );
+      allow delete: if isSignedIn()
+        && isValidId(uid)
+        && (
+          (isBusinessOwner(existing().businessId) && existing().role in ['worker', 'business_admin'])
+          || (hasAdminPerm(existing().businessId, 'manageWorkers') && existing().role == 'worker')
+        );
+    }
+
+    // /workerInviteIndex/{inviteEmail}: email-matched worker invites scoped to one businessId
+    match /workerInviteIndex/{inviteEmail} {
+      allow get: if isSignedIn() && isValidEmailKey(inviteEmail) && (
+        (hasVerifiedEmail() && inviteEmail == request.auth.token.email.lower())
+        || (resource == null && isAnyBusinessAdmin())
+        || (resource != null && isBusinessAdminMember(existing().businessId))
+      );
+      allow list: if isSignedIn() && isBusinessAdminMember(existing().businessId);
+      allow create: if isSignedIn()
+        && isValidEmailKey(inviteEmail)
+        && isValidWorkerInviteIndex(incoming())
+        && incoming().email == inviteEmail
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasAdminPerm(incoming().businessId, 'manageWorkers');
+      allow update: if isSignedIn()
+        && isValidEmailKey(inviteEmail)
+        && isValidWorkerInviteIndex(incoming())
+        && incoming().email == existing().email
+        && incoming().businessId == existing().businessId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          hasAdminPerm(existing().businessId, 'manageWorkers')
+          || (
+            hasVerifiedEmail()
+            && inviteEmail == request.auth.token.email.lower()
+            && existing().claimed == false
+            && incoming().claimed == true
+            && incoming().claimedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedByUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidEmailKey(inviteEmail) && hasAdminPerm(existing().businessId, 'manageWorkers');
+    }
+
+    // /adminInvites/{token}: single-use, time-limited, email-locked business_admin invites
+    match /adminInvites/{token} {
+      allow get: if isSignedIn()
+        && token.size() >= 24 && token.size() <= 96
+        && resource != null
+        && (
+          isBusinessOwner(existing().businessId)
+          || (hasVerifiedEmail() && existing().email == request.auth.token.email.lower())
+        );
+      allow list: if isSignedIn() && isBusinessOwner(existing().businessId);
+      allow create: if isSignedIn()
+        && isValidAdminInvite(incoming())
+        && incoming().token == token
+        && incoming().role == 'business_admin'
+        && incoming().claimed == false
+        && incoming().revoked == false
+        && incoming().active == true
+        && incoming().invitedBy == request.auth.uid
+        && incoming().expiresAt > request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isBusinessOwner(incoming().businessId);
+      allow update: if isSignedIn()
+        && isValidAdminInvite(incoming())
+        && incoming().token == existing().token
+        && incoming().email == existing().email
+        && incoming().businessId == existing().businessId
+        && incoming().role == 'business_admin'
+        && incoming().invitedBy == existing().invitedBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isBusinessOwner(existing().businessId)
+          || (
+            hasVerifiedEmail()
+            && existing().email == request.auth.token.email.lower()
+            && existing().claimed == false
+            && existing().revoked == false
+            && existing().active == true
+            && existing().expiresAt > request.time
+            && incoming().claimed == true
+            && incoming().claimedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedByUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isSignedIn() && isBusinessOwner(existing().businessId);
+    }
+
+    // /adminInviteIndex/{inviteEmail}: lookup pointer for invited admin auto-detection
+    match /adminInviteIndex/{inviteEmail} {
+      allow get: if isSignedIn() && isValidEmailKey(inviteEmail) && (
+        (hasVerifiedEmail() && inviteEmail == request.auth.token.email.lower())
+        || (resource == null && isAnyBusinessOwner())
+        || (resource != null && isBusinessOwner(existing().businessId))
+      );
+      allow list: if isSignedIn() && isBusinessOwner(existing().businessId);
+      allow create: if isSignedIn()
+        && isValidEmailKey(inviteEmail)
+        && isValidAdminInviteIndex(incoming())
+        && incoming().email == inviteEmail
+        && incoming().invitedBy == request.auth.uid
+        && incoming().claimed == false
+        && incoming().revoked == false
+        && incoming().updatedAt == request.time
+        && isBusinessOwner(incoming().businessId);
+      allow update: if isSignedIn()
+        && isValidEmailKey(inviteEmail)
+        && isValidAdminInviteIndex(incoming())
+        && incoming().email == existing().email
+        && incoming().businessId == existing().businessId
+        && incoming().updatedAt == request.time
+        && (
+          isBusinessOwner(existing().businessId)
+          || (
+            hasVerifiedEmail()
+            && inviteEmail == request.auth.token.email.lower()
+            && existing().claimed == false
+            && existing().revoked == false
+            && incoming().claimed == true
+            && incoming().token == existing().token
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'updatedAt'])
+            && getAfter(/databases/$(database)/documents/adminInvites/$(existing().token)).data.claimed == true
+            && getAfter(/databases/$(database)/documents/adminInvites/$(existing().token)).data.claimedByUid == request.auth.uid
+          )
+        );
+      allow delete: if isSignedIn() && isValidEmailKey(inviteEmail) && isBusinessOwner(existing().businessId);
+    }
+
+    // =========================================================================
+    // 2. MULTI-TENANT BUSINESS WORKSPACES (/businesses/{businessId}/...)
+    // =========================================================================
+    match /businesses/{businessId} {
+      allow get: if isSignedIn() && isValidBusinessId(businessId) && (
+        (resource != null && existing().ownerUid == request.auth.uid)
+        || (resource == null && isLegacyAdmin())
+        || isActiveBusinessMember(businessId, request.auth.uid)
+      );
+      // Owners/workers cannot enumerate other businesses!
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidBusinessId(businessId)
+        && isValidBusiness(incoming())
+        && incoming().businessId == businessId
+        && incoming().ownerUid == request.auth.uid
+        && incoming().active == true
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/userIndex/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.role in ['owner', 'primary_owner']
+        && existsAfter(/databases/$(database)/documents/userIndex/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.businessId == businessId
+        && getAfter(/databases/$(database)/documents/userIndex/$(request.auth.uid)).data.role in ['owner', 'primary_owner'];
+
+      allow update: if isSignedIn()
+        && isValidBusinessId(businessId)
+        && isValidBusiness(incoming())
+        && incoming().businessId == existing().businessId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Primary owner or authorized business admin editing settings (cannot alter ownerUid/active)
+          (
+            hasAdminPerm(businessId, 'manageSettings')
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().active == existing().active
+            && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'category', 'businessType', 'address', 'phone', 'logoUrl', 'settings', 'updatedAt'])
+          )
+          // Primary owner ONLY transferring ownership to an active business_admin of the SAME business
+          || (
+            isBusinessOwner(businessId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['ownerUid', 'updatedAt'])
+            && incoming().ownerUid != existing().ownerUid
+            && exists(/databases/$(database)/documents/businesses/$(businessId)/members/$(incoming().ownerUid))
+            && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(incoming().ownerUid)).data.active == true
+            && get(/databases/$(database)/documents/businesses/$(businessId)/members/$(incoming().ownerUid)).data.role in ['owner', 'primary_owner', 'business_admin']
+          )
+        );
+
+      allow delete: if false;
+
+      // 2a. /businesses/{businessId}/members/{uid}
+      match /members/{uid} {
+        allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(uid) && (
+          isBusinessAdminMember(businessId)
+          || isSelf(uid)
+        );
+        allow list: if isBusinessAdminMember(businessId);
+
+        allow create: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(uid)
+          && isValidMember(incoming())
+          && incoming().uid == uid
+          && incoming().businessId == businessId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            // Owner bootstrapping their own workspace (atomic batch)
+            (
+              isSelf(uid)
+              && incoming().role in ['owner', 'primary_owner']
+              && incoming().active == true
+              && !exists(/databases/$(database)/documents/businesses/$(businessId))
+              && existsAfter(/databases/$(database)/documents/businesses/$(businessId))
+              && getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == request.auth.uid
+            )
+            // Primary owner or admin with manageWorkers adding a worker to THEIR business
+            || (
+              hasAdminPerm(businessId, 'manageWorkers')
+              && incoming().role == 'worker'
+            )
+            // Verified worker claiming an unclaimed email invite belonging to THIS business
+            || (
+              isSelf(uid)
+              && hasVerifiedEmail()
+              && incoming().role == 'worker'
+              && incoming().email == request.auth.token.email.lower()
+              && exists(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower()))
+              && get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.claimed == false
+              && get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.businessId == businessId
+              && incoming().workerId == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.workerId
+              && incoming().name == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.name
+              && incoming().phone == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.phone
+              && incoming().joiningDate == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.joiningDate
+              && incoming().designation == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.designation
+              && incoming().active == get(/databases/$(database)/documents/workerInviteIndex/$(request.auth.token.email.lower())).data.active
+            )
+            // Verified invitee claiming a valid single-use, unexpired business_admin invite
+            || (
+              isSelf(uid)
+              && hasVerifiedEmail()
+              && incoming().role == 'business_admin'
+              && incoming().active == true
+              && incoming().email == request.auth.token.email.lower()
+              && exists(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower()))
+              && get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.claimed == false
+              && get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.revoked == false
+              && get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.businessId == businessId
+              && get(/databases/$(database)/documents/adminInvites/$(get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.token)).data.expiresAt > request.time
+              && incoming().permissions == get(/databases/$(database)/documents/adminInvites/$(get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.token)).data.permissions
+              && incoming().invitedBy == get(/databases/$(database)/documents/adminInvites/$(get(/databases/$(database)/documents/adminInviteIndex/$(request.auth.token.email.lower())).data.token)).data.invitedBy
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(uid)
+          && isValidMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().businessId == existing().businessId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Primary owner managing workers or business_admins (cannot remove self as owner without transfer)
+            (
+              isBusinessOwner(businessId)
+              && (
+                (existing().role in ['worker', 'business_admin'] && incoming().role == existing().role)
+                || (existing().role in ['owner', 'primary_owner'] && uid == request.auth.uid && incoming().role == existing().role && incoming().active == true)
+                || (
+                  existing().role == 'business_admin'
+                  && incoming().role == 'primary_owner'
+                  && getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid == uid
+                )
+                || (
+                  uid == request.auth.uid
+                  && existing().role in ['owner', 'primary_owner']
+                  && incoming().role == 'business_admin'
+                  && getAfter(/databases/$(database)/documents/businesses/$(businessId)).data.ownerUid != uid
+                )
+              )
+            )
+            // Business admin with manageWorkers managing worker records ONLY (never owner/other admins)
+            || (
+              hasAdminPerm(businessId, 'manageWorkers')
+              && existing().role == 'worker'
+              && incoming().role == 'worker'
+            )
+            // Self updating strictly personal profile fields (never role, active, permissions, workerId)
+            || (
+              isSelf(uid)
+              && isActiveBusinessMember(businessId, uid)
+              && incoming().role == existing().role
+              && incoming().active == existing().active
+              && incoming().workerId == existing().workerId
+              && incoming().designation == existing().designation
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'language', 'photoUrl', 'mustChangePassword', 'updatedAt'])
+            )
+          );
+
+        allow delete: if (
+          (isBusinessOwner(businessId) && isValidId(uid) && existing().role in ['worker', 'business_admin'] && uid != request.auth.uid)
+          || (hasAdminPerm(businessId, 'manageWorkers') && isValidId(uid) && existing().role == 'worker')
+        );
+      }
+
+      // 2b. /businesses/{businessId}/workerCompensation/{uid} (Primary Owner or granted manageCompensation)
+      match /workerCompensation/{uid} {
+        allow get: if hasAdminPerm(businessId, 'manageCompensation') && isValidId(uid);
+        allow list: if hasAdminPerm(businessId, 'manageCompensation');
+        allow create, update: if hasAdminPerm(businessId, 'manageCompensation')
+          && isValidId(uid)
+          && isValidWorkerCompensation(incoming())
+          && incoming().uid == uid
+          && incoming().updatedBy == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow delete: if hasAdminPerm(businessId, 'manageCompensation') && isValidId(uid);
+      }
+
+      // 2c. /businesses/{businessId}/attendance/{attendanceId}
+      match /attendance/{attendanceId} {
+        allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(attendanceId) && (
+          isBusinessAdminMember(businessId)
+          || (
+            isActiveBusinessMember(businessId, request.auth.uid)
+            && (
+              (
+                resource == null
+                && attendanceId.size() == (request.auth.uid.size() + 11)
+                && attendanceId[0:request.auth.uid.size() + 1] == (request.auth.uid + '_')
+              )
+              || (resource != null && existing().workerUid == request.auth.uid)
+            )
+          )
+        );
+        allow list: if isBusinessAdminMember(businessId)
+          || (isActiveBusinessMember(businessId, request.auth.uid) && existing().workerUid == request.auth.uid);
+
+        allow create: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(attendanceId)
+          && isValidAttendance(incoming())
+          && incoming().attendanceId == attendanceId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (!('businessId' in incoming()) || incoming().businessId == businessId)
+          && (
+            hasAdminPerm(businessId, 'manageAttendance')
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && incoming().workerUid == request.auth.uid
+              && attendanceId == (request.auth.uid + '_' + incoming().date)
+              && incoming().checkInAt == request.time
+              && (!('checkOutAt' in incoming()) || incoming().checkOutAt == null)
+              && incoming().totalWorkingMinutes == 0
+              && incoming().status in ['working', 'late']
+              && incoming().missedCheckout == false
+              && (!('correctionReason' in incoming()) || incoming().correctionReason == null)
+              && (!('correctedBy' in incoming()) || incoming().correctedBy == null)
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(attendanceId)
+          && isValidAttendance(incoming())
+          && incoming().attendanceId == existing().attendanceId
+          && incoming().workerUid == existing().workerUid
+          && incoming().workerId == existing().workerId
+          && incoming().date == existing().date
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            hasAdminPerm(businessId, 'manageAttendance')
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && existing().workerUid == request.auth.uid
+              && existing().status in ['working', 'late', 'missed_checkout']
+              && ('checkInAt' in existing())
+              && existing().checkInAt is timestamp
+              && (!('checkOutAt' in existing()) || existing().checkOutAt == null)
+              && incoming().checkInAt == existing().checkInAt
+              && incoming().checkOutAt == request.time
+              && incoming().status == 'checked_out'
+              && incoming().missedCheckout == false
+              && incoming().diff(existing()).affectedKeys().hasOnly(['checkOutAt', 'totalWorkingMinutes', 'status', 'missedCheckout', 'updatedAt'])
+            )
+          );
+
+        allow delete: if hasAdminPerm(businessId, 'manageAttendance') && isValidId(attendanceId);
+      }
+
+      // 2d. /businesses/{businessId}/tasks/{taskId}
+      match /tasks/{taskId} {
+        allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(taskId) && (
+          isBusinessAdminMember(businessId)
+          || (isActiveBusinessMember(businessId, request.auth.uid) && resource != null && (request.auth.uid in existing().assignedWorkerUids))
+        );
+        allow list: if isBusinessAdminMember(businessId)
+          || (isActiveBusinessMember(businessId, request.auth.uid) && (request.auth.uid in existing().assignedWorkerUids));
+
+        allow create: if hasAdminPerm(businessId, 'manageTasks')
+          && isValidId(taskId)
+          && isValidWorkTask(incoming())
+          && incoming().taskId == taskId
+          && (!('businessId' in incoming()) || incoming().businessId == businessId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(taskId)
+          && isValidWorkTask(incoming())
+          && incoming().taskId == existing().taskId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            hasAdminPerm(businessId, 'manageTasks')
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && (request.auth.uid in existing().assignedWorkerUids)
+              && existing().status != 'approved'
+              && (
+                !incoming().diff(existing()).affectedKeys().hasAny(['workerVoiceCount'])
+                || (
+                  ('workerVoiceCount' in existing())
+                  && existing().workerVoiceCount is number
+                  && incoming().workerVoiceCount == existing().workerVoiceCount + 1
+                )
+                || (
+                  !('workerVoiceCount' in existing())
+                  && incoming().workerVoiceCount == 1
+                )
+              )
+              && (
+                (
+                  incoming().status in ['accepted', 'in_progress', 'completed']
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'progressPercent', 'completionNotes', 'completedAt', 'workerVoiceCount', 'updatedAt'])
+                  && (
+                    (incoming().status == 'completed' && incoming().completedAt == request.time && incoming().progressPercent == 100)
+                    || incoming().status in ['accepted', 'in_progress']
+                  )
+                )
+                || (
+                  incoming().status == existing().status
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['workerVoiceCount', 'updatedAt'])
+                )
+              )
+            )
+          );
+
+        allow delete: if hasAdminPerm(businessId, 'manageTasks') && isValidId(taskId);
+
+        // /businesses/{businessId}/tasks/{taskId}/voiceNotes/{noteId}
+        match /voiceNotes/{noteId} {
+          allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(taskId) && isValidId(noteId) && (
+            isBusinessAdminMember(businessId)
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && exists(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId))
+              && (request.auth.uid in get(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId)).data.assignedWorkerUids)
+            )
+          );
+          allow list: if isSignedIn() && isValidBusinessId(businessId) && isValidId(taskId) && (
+            isBusinessAdminMember(businessId)
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && exists(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId))
+              && (request.auth.uid in get(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId)).data.assignedWorkerUids)
+            )
+          );
+          allow create: if isSignedIn()
+            && isValidBusinessId(businessId)
+            && isValidId(taskId)
+            && isValidId(noteId)
+            && isValidVoiceNote(incoming())
+            && incoming().noteId == noteId
+            && incoming().taskId == taskId
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId))
+            && (
+              (
+                hasAdminPerm(businessId, 'manageTasks')
+                && incoming().senderUid == request.auth.uid
+                && incoming().senderRole in ['owner', 'primary_owner', 'business_admin']
+                && incoming().kind in ['assignment', 'feedback']
+              )
+              || (
+                isBusinessOwner(businessId)
+                && isLegacyAdmin()
+              )
+              || (
+                isActiveBusinessMember(businessId, request.auth.uid)
+                && incoming().senderUid == request.auth.uid
+                && incoming().senderRole == 'worker'
+                && incoming().kind == 'progress'
+                && (request.auth.uid in get(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId)).data.assignedWorkerUids)
+                && get(/databases/$(database)/documents/businesses/$(businessId)/tasks/$(taskId)).data.status != 'approved'
+              )
+            );
+          allow update: if false;
+          allow delete: if hasAdminPerm(businessId, 'manageTasks') && isValidId(taskId) && isValidId(noteId);
+        }
+      }
+
+      // 2e. /businesses/{businessId}/notifications/{notificationId}
+      match /notifications/{notificationId} {
+        allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(notificationId) && (
+          (isBusinessAdminMember(businessId) && resource != null && existing().recipientId == 'OWNER')
+          || (isActiveBusinessMember(businessId, request.auth.uid) && resource != null && existing().recipientUid == request.auth.uid)
+        );
+        allow list: if (isBusinessAdminMember(businessId) && existing().recipientId == 'OWNER')
+          || (isActiveBusinessMember(businessId, request.auth.uid) && existing().recipientUid == request.auth.uid);
+
+        allow create: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(notificationId)
+          && isValidNotification(incoming())
+          && incoming().notificationId == notificationId
+          && (!('businessId' in incoming()) || incoming().businessId == businessId)
+          && incoming().createdAt == request.time
+          && (
+            isBusinessAdminMember(businessId)
+            || (
+              isActiveBusinessMember(businessId, request.auth.uid)
+              && incoming().read == false
+              && incoming().recipientId == 'OWNER'
+              && incoming().type in ['check_in', 'check_out', 'task_completed', 'task_updated']
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(notificationId)
+          && isValidNotification(incoming())
+          && incoming().notificationId == existing().notificationId
+          && incoming().recipientId == existing().recipientId
+          && incoming().recipientUid == existing().recipientUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read'])
+          && (
+            (isBusinessAdminMember(businessId) && existing().recipientId == 'OWNER')
+            || (isActiveBusinessMember(businessId, request.auth.uid) && existing().recipientUid == request.auth.uid)
+          );
+
+        allow delete: if isBusinessAdminMember(businessId) && isValidId(notificationId);
+      }
+
+      // 2f. /businesses/{businessId}/announcements/{announcementId}
+      match /announcements/{announcementId} {
+        allow get: if isValidBusinessId(businessId) && isValidId(announcementId) && (
+          isBusinessAdminMember(businessId) || isActiveBusinessMember(businessId, request.auth.uid)
+        );
+        allow list: if isBusinessAdminMember(businessId) || isActiveBusinessMember(businessId, request.auth.uid);
+        allow create: if isBusinessAdminMember(businessId)
+          && isValidId(announcementId)
+          && isValidAnnouncement(incoming())
+          && incoming().announcementId == announcementId
+          && (!('businessId' in incoming()) || incoming().businessId == businessId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if isBusinessAdminMember(businessId)
+          && isValidId(announcementId)
+          && isValidAnnouncement(incoming())
+          && incoming().announcementId == existing().announcementId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isBusinessAdminMember(businessId) && isValidId(announcementId);
+      }
+
+      // 2g. /businesses/{businessId}/reports/{reportId}
+      match /reports/{reportId} {
+        allow get: if hasAdminPerm(businessId, 'viewReports') && isValidId(reportId);
+        allow list: if hasAdminPerm(businessId, 'viewReports');
+        allow create: if hasAdminPerm(businessId, 'viewReports')
+          && isValidId(reportId)
+          && isValidSavedReport(incoming())
+          && incoming().reportId == reportId
+          && incoming().businessId == businessId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if hasAdminPerm(businessId, 'viewReports') && isValidId(reportId);
+      }
+
+      // 2h. /businesses/{businessId}/documents/{docId}
+      match /documents/{docId} {
+        allow get: if isValidBusinessId(businessId) && isValidId(docId) && (
+          isBusinessAdminMember(businessId) || isActiveBusinessMember(businessId, request.auth.uid)
+        );
+        allow list: if isBusinessAdminMember(businessId) || isActiveBusinessMember(businessId, request.auth.uid);
+        allow create: if isBusinessAdminMember(businessId)
+          && isValidId(docId)
+          && isValidWorkspaceDocument(incoming())
+          && incoming().docId == docId
+          && incoming().businessId == businessId
+          && incoming().uploadedBy == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update: if isBusinessAdminMember(businessId)
+          && isValidId(docId)
+          && isValidWorkspaceDocument(incoming())
+          && incoming().docId == existing().docId
+          && incoming().businessId == existing().businessId
+          && incoming().uploadedBy == existing().uploadedBy
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isBusinessAdminMember(businessId) && isValidId(docId);
+      }
+
+      // 2i. /businesses/{businessId}/auditLogs/{logId} (Immutable Admin Trail)
+      match /auditLogs/{logId} {
+        allow get: if hasAdminPerm(businessId, 'viewAuditLogs') && isValidId(logId);
+        allow list: if hasAdminPerm(businessId, 'viewAuditLogs');
+        allow create: if isBusinessAdminMember(businessId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming())
+          && incoming().logId == logId
+          && (!('businessId' in incoming()) || incoming().businessId == businessId)
+          && incoming().actorUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // 2j. /businesses/{businessId}/sessions/{sessionId} (Non-locking Multi-Device Session Registry)
+      match /sessions/{sessionId} {
+        allow get: if isSignedIn() && isValidBusinessId(businessId) && isValidId(sessionId) && (
+          isBusinessOwner(businessId)
+          || (resource != null && existing().uid == request.auth.uid)
+        );
+        allow list: if isSignedIn() && (
+          isBusinessOwner(businessId)
+          || existing().uid == request.auth.uid
+        );
+        allow create: if isActiveBusinessMember(businessId, request.auth.uid)
+          && isValidId(sessionId)
+          && isValidUserSession(incoming())
+          && incoming().sessionId == sessionId
+          && incoming().uid == request.auth.uid
+          && incoming().businessId == businessId
+          && incoming().revoked == false
+          && incoming().loginAt == request.time
+          && incoming().lastActiveAt == request.time;
+        allow update: if isSignedIn()
+          && isValidBusinessId(businessId)
+          && isValidId(sessionId)
+          && isValidUserSession(incoming())
+          && incoming().sessionId == existing().sessionId
+          && incoming().uid == existing().uid
+          && incoming().businessId == existing().businessId
+          && incoming().loginAt == existing().loginAt
+          && (
+            (
+              isBusinessOwner(businessId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'revokedAt', 'revokedBy'])
+            )
+            || (
+              existing().uid == request.auth.uid
+              && !(existing().revoked == true && incoming().revoked == false)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['lastActiveAt', 'lastActiveAtMs', 'revoked', 'revokedAt', 'revokedBy'])
+            )
+          );
+        allow delete: if isBusinessOwner(businessId) || (isSignedIn() && existing().uid == request.auth.uid);
+      }
+    }
+
+    // =========================================================================
+    // 3. PRESERVED LEGACY COLLECTIONS (Read-Only for Safe Migration, Zero Deletes)
+    //    Gated strictly on existing /admins/{uid} marker docs — NO hardcoded email.
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && isSelf(uid);
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isSelf(uid) || isLegacyAdmin());
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /workerCompensation/{uid} {
+      allow get: if isLegacyAdmin() && isValidId(uid);
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isSignedIn() && isValidId(attendanceId) && (isLegacyAdmin() || (resource != null && existing().workerUid == request.auth.uid));
+      allow list: if isLegacyAdmin() || (isSignedIn() && existing().workerUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isSignedIn() && isValidId(taskId) && (isLegacyAdmin() || (resource != null && (request.auth.uid in existing().assignedWorkerUids)));
+      allow list: if isLegacyAdmin() || (isSignedIn() && (request.auth.uid in existing().assignedWorkerUids));
+      allow create, update, delete: if false;
+
+      match /voiceNotes/{noteId} {
+        allow get: if isSignedIn() && isValidId(taskId) && isValidId(noteId) && isLegacyAdmin();
+        allow list: if isLegacyAdmin();
+        allow create, update, delete: if false;
+      }
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && isLegacyAdmin();
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /announcements/{announcementId} {
+      allow get: if isSignedIn() && isValidId(announcementId) && isLegacyAdmin();
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get: if isSignedIn() && isValidId(settingId) && isLegacyAdmin();
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isLegacyAdmin() && isValidId(logId);
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /workerInvites/{inviteEmail} {
+      allow get: if isSignedIn() && isValidEmailKey(inviteEmail) && (
+        isLegacyAdmin()
+        || (hasVerifiedEmail() && inviteEmail == request.auth.token.email.lower())
+      );
+      allow list: if isLegacyAdmin();
+      allow create, update, delete: if false;
+    }
+  }
+}
