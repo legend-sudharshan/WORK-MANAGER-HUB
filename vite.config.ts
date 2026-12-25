@@ -16,8 +16,10 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           name: 'WorkForce Hub – Multi-Business Work Manager',
-          short_name: 'WorkForce Hub',
+          short_name: 'WorkForce',
           description: 'Multi-tenant workforce management platform with independent business workspaces, attendance, voice-enabled tasks, and reporting.',
+          lang: 'en',
+          categories: ['business', 'productivity'],
           theme_color: '#1E4E79',
           background_color: '#F4F6F8',
           display: 'standalone',
